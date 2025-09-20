@@ -17,3 +17,6 @@ Default hyperparameters & networks work well on a wide range of Gymnasium enviro
  - PyTorch
  - NumPy
  - Gymnasium
+ - Python
+ - Computer
+ 
