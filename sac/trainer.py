@@ -1,0 +1,145 @@
+import torch, numpy as np, config as cfg
+from torch import nn as nn
+from sac.agent import Agent
+from sac.replay_buffer import ReplayBuffer
+
+class Trainer:
+    def __init__(self, agent: Agent, 
+                 gamma=cfg.gamma, 
+                 lr=cfg.lr, 
+                 alpha=cfg.alpha, 
+                 buffer_size=cfg.buffer_size,
+                 buffer_dtype=cfg.buffer_dtype,
+                 batch_size=cfg.batch_size,):
+        self.agent = agent
+        self.gamma = gamma
+        self.alpha = alpha
+        params = []
+        for net in agent.nets:
+            params += list(net.parameters())
+        # separate optimizers for separate gradient updates
+        self.q_optim = torch.optim.Adam(list(agent.q1.parameters()) + list(agent.q2.parameters()), lr=lr, weight_decay=cfg.l2_reg_q)
+        self.actor_optim = torch.optim.Adam(agent.actor.parameters(), lr=lr, weight_decay=cfg.l2_reg_actor)
+
+        self.replay_buffer = ReplayBuffer(buffer_size=buffer_size, dtype=buffer_dtype)
+        self.batch_size = batch_size
+
+
+    def loss_SAC(self, states_replay, actions_replay, rewards_replay, transitions_replay, dones_replay):
+        """ Compute SAC losses for a batch of transitions AND apply gradients"""
+        actions_replay = actions_replay / cfg.max_action  # scale action back to -1 to 1 range for training
+
+        # get raw action values (since the values before tanh are needed for logprob calculation)
+        actions_next, act_mean_next, act_std_next = self.agent.get_action(transitions_replay, clamp=False)
+        actions_curr, act_mean_curr, act_std_curr = self.agent.get_action(states_replay, clamp=False)
+
+        # calculations taken from original 2018 paper
+        act_unclamped_next = actions_next
+        actions_next = torch.tanh(actions_next) # don't multiply; from perspective of agent, action space is -1 to 1. scale only when passing to env
+        act_unclamped_probs_next = torch.exp(-0.5 * ((act_unclamped_next - act_mean_next) / act_std_next) ** 2) / (act_std_next * np.sqrt(2 * np.pi))
+        act_logprobs_next = torch.log(act_unclamped_probs_next + cfg.eps) - torch.sum(torch.log(1 - actions_next ** 2 + cfg.eps), dim=-1, keepdim=True)
+
+        act_unclamped_curr = actions_curr
+        actions_curr = torch.tanh(actions_curr)
+        act_unclamped_probs_curr = torch.exp(-0.5 * ((act_unclamped_curr - act_mean_curr) / act_std_curr) ** 2) /(act_std_curr * np.sqrt(2 * np.pi))
+        act_logprobs_curr = torch.log(act_unclamped_probs_curr + cfg.eps) - torch.sum(torch.log(1 - actions_curr ** 2 + cfg.eps), dim=-1, keepdim=True)
+
+        # august 10: added detach to actor_target = (q.detach() - self.alpha * act_logprobs_curr)
+        # august 12: changed to instead work through different optimizers
+        # critic update
+        q1_replay = self.agent.q1(states_replay, actions_replay)
+        q2_replay = self.agent.q2(states_replay, actions_replay)
+        q_target = torch.min(self.agent.q1_target(transitions_replay, actions_next), self.agent.q2_target(transitions_replay, actions_next))
+        expected_return = (rewards_replay.unsqueeze(-1) + self.gamma * (1-dones_replay) * (q_target - self.alpha * act_logprobs_next)).detach() # can keep detach here as this won't have grads anyway
+        critic_loss = (q1_replay - expected_return) ** 2 + (q2_replay - expected_return) ** 2
+        critic_loss = critic_loss.mean()
+
+        self.q_optim.zero_grad() # this step has to happen before actor update,
+                                 #     or else the parameters will have changed 
+                                 #     in the graph and torch doesn't like that
+        critic_loss.backward()
+        self.q_optim.step()
+
+        # actor update
+        q1_curr = self.agent.q1(states_replay, actions_curr)
+        q2_curr = self.agent.q2(states_replay, actions_curr)
+        q_curr = torch.min(q1_curr, q2_curr)
+        actor_target = (q_curr - self.alpha * act_logprobs_curr)
+        actor_loss = -actor_target.mean()
+
+        self.actor_optim.zero_grad()
+        actor_loss.backward()
+        self.actor_optim.step()
+
+        metrics = dict(
+            # these metrics are cool
+            actor=actor_loss.item(),
+            critic=critic_loss.item(),
+            avg_std=act_std_curr.mean().item(),
+            avg_mean=act_mean_curr.mean().item(),
+            max_std=act_std_curr.max().item(),
+            max_abs_mean=act_mean_curr.abs().max().item(),
+            actor_ent=0  # SAC does not have actor entropy loss
+        )
+
+        return actor_loss, critic_loss, metrics
+
+
+    def train_step(self):
+        """ A single gradient update step """
+        self.agent.set_train()
+
+        if self.replay_buffer.size < cfg.buffer_min_size * self.replay_buffer.buffer_size:
+            # return dummy values if not enough data to train yet
+            return 0, dict( actor=0, critic=0, actor_ent=0, avg_std=0, avg_mean=0, max_std=0, max_abs_mean=0)
+
+        states, actions, rewards, transitions, dones = self.replay_buffer.sample(self.batch_size)
+        actor_loss, critic_loss, metrics = self.loss_SAC(states, actions, rewards, transitions, dones)
+        self.agent.update_target_nets(cfg.critic_ema_tau)
+
+        return (actor_loss + critic_loss).item(), metrics
+
+
+    def train(self):
+        """ performs multiple (>= 1) training steps when called and averages metrics"""
+        total_loss = 0
+        metrics = {}
+        for i in range(cfg.train_steps_per_update):
+            # loop thru gradient steps
+            total_loss_i, metrics_i = self.train_step()
+            if i == 0:
+                metrics = {key: value for key, value in metrics_i.items()}
+            else:
+                for key in metrics:
+                    metrics[key] += metrics_i[key]
+            total_loss += total_loss_i
+        total_loss /= cfg.train_steps_per_update
+        for key in metrics:
+            metrics[key] /= cfg.train_steps_per_update
+        return total_loss, metrics # return means for losses & metrics
+
+
+    def add_to_buffer(self, state, action, reward, next_state, done):
+        self.replay_buffer.add(
+            state=state, 
+            action=action, 
+            reward=reward, 
+            next_state=next_state, 
+            done=done
+        )
+
+
+    def save(self, path: str, train_info=None):
+        self.agent.save(path)
+        torch.save(self.replay_buffer, path + "replay_buffer.pt")
+        torch.save(train_info, path + "train_info.pt")
+
+
+    def load(self, path: str, inference: bool = False):
+        self.agent.load(path)
+        if inference:
+            return
+
+        self.replay_buffer = torch.load(path + "replay_buffer.pt", weights_only=False)
+        self.replay_buffer.no_grad()
+        return torch.load(path + "train_info.pt", weights_only=False)
